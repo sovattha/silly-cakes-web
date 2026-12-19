@@ -106,7 +106,7 @@ button{font:inherit;color:inherit;-webkit-tap-highlight-color:transparent}
 <div class="screen" id="shop" hidden></div>
 <div id="gift" hidden></div>
 <svg id="hand" viewBox="0 0 64 64"><path d="M26 58c-6-4-14-14-16-20-1-4 3-6 6-3l6 6V10c0-3 2-5 4-5s4 2 4 5v18l2-1c2-1 5 0 5 2l1 1c2-1 5 0 5 3l1 1c2-1 5 1 5 3v12c0 6-3 9-6 12z" fill="#fff" stroke="#7a2b52" stroke-width="3" stroke-linejoin="round"/></svg>
-<div id="ver">v2</div>
+<div id="ver">v3</div>
 <div id="dbg" hidden></div>
 <script>/**
  * @license
@@ -179,6 +179,7 @@ let ac = null;
 function unlockAudio() {
   if (!ac) { try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { ac = null; } }
   if (ac && ac.state === 'suspended') ac.resume().catch(() => {});
+  if (typeof music !== 'undefined') music.wake();
 }
 function tone(f0, f1, dur, type = 'sine', vol = 0.16, delay = 0) {
   if (!ac || ac.state !== 'running' || muted) return;
@@ -490,7 +491,7 @@ const sfx = {
 
 // ---- 06-track.js ----
 // ---------- analytics (PostHog, no cookies) and the build description ----------
-const BUILD = {"version": "2", "portal": ""};
+const BUILD = {"version": "3", "portal": ""};
 const ANALYTICS = (() => {
   const cfg = Object.assign({game: 'silly-cakes', version: BUILD.version}, {"host": "https://eu.i.posthog.com", "key": "phc_DfJoVShGYWzE4Qq8gocPAisAskZaRJycA8X5pF29GJJC"});
   const sink = navigator.webdriver ? (window.__analyticsLog = []) : null;
@@ -526,6 +527,123 @@ const PORTAL = {
   call(name, ...args) { if (!this.sdk) return; try { this.sdk.game[name](...args); } catch (_) { /* ignore */ } },
   tick(on) { if (this.sdk && on !== this.playing) { this.playing = on; this.call(on ? 'gameplayStart' : 'gameplayStop'); } },
 };
+
+// ---- 08-music.js ----
+// ---------- music: a soft generated loop per mood, and the customers' babble ----------
+// Everything is synthesised (Q7 a): no file to load. Notes are scheduled on the audio clock a
+// little ahead of time by one light timer, so the beat stays steady when frames drop.
+const music = (() => {
+  const BPM = 96, EIGHTH = 60 / BPM / 2, LOOK = 0.35, STEPS = 32; // 4 bars of eighths
+  // C major pentatonic, MIDI numbers.
+  const midi = n => 440 * Math.pow(2, (n - 69) / 12);
+  const C = 72, D = 74, E = 76, G = 79, A = 81, C2 = 84, D2 = 86, E2 = 88, G1 = 67, A1 = 69;
+  const _ = null;
+  // Chords per bar: I vi IV V (roots for the bass, triads for the pads).
+  const BASS = [48, 45, 41, 43];
+  const PADS = [[60, 64, 67], [57, 60, 64], [53, 57, 60], [55, 59, 62]];
+  const MOODS = {
+    // Calm: few notes, a music box over soft pads.
+    title: {lead: [E, _, G, _, A, _, G, _, E, _, D, _, C, _, _, _, A1, _, C, _, D, _, E, _, D, _, C, _, D, _, _, _], type: 'sine', vol: 0.5, bells: false, swing: 0},
+    shop: {lead: [C, _, E, G, _, E, D, _, A1, _, C, E, _, D, C, _, A1, C, _, D, E, _, G, _, G1, _, A1, C, D, _, _, _], type: 'triangle', vol: 0.42, bells: false, swing: 0.08},
+    // Brighter for the tasting and the day end: an octave up, with bells.
+    taste: {lead: [G, A, C2, _, A, G, E, _, C2, D2, E2, _, D2, C2, A, _, C2, _, A, G, E, _, G, A, G, E, D, E, C, _, _, _], type: 'triangle', vol: 0.45, bells: true, swing: 0},
+  };
+  let master = null, echo = null, mood = null, step = 0, next = 0, timer = 0, gen = 0, isMuted = false;
+  const live = new Set();
+  function graph() {
+    if (master || !ac) return;
+    master = ac.createGain(); master.gain.value = 0;
+    const d = ac.createDelay(1), fb = ac.createGain(), wet = ac.createGain();
+    d.delayTime.value = EIGHTH * 3; fb.gain.value = 0.28; wet.gain.value = 0.25;
+    master.connect(ac.destination); master.connect(d); d.connect(fb).connect(d); d.connect(wet).connect(ac.destination);
+    echo = d;
+  }
+  function note(f, t, dur, type, vol, attack = 0.02) {
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type; o.frequency.value = f;
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + attack); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(master); o.start(t); o.stop(t + dur + 0.05);
+    live.add(o); o.onended = () => { live.delete(o); g.disconnect(); };
+  }
+  function schedule() {
+    if (!ac || ac.state !== 'running' || !mood || !master) return;
+    const m = MOODS[mood];
+    if (next < ac.currentTime) next = ac.currentTime + 0.05;
+    while (next < ac.currentTime + LOOK) {
+      const t = next + (step % 2 ? m.swing * EIGHTH : 0), bar = (step / 8) | 0, n = m.lead[step];
+      if (n !== null) note(midi(n), t, EIGHTH * 1.8, m.type, 0.16 * m.vol);
+      if (step % 8 === 0) {
+        note(midi(BASS[bar]), t, EIGHTH * 7, 'sine', 0.3 * m.vol, 0.05);
+        for (const p of PADS[bar]) note(midi(p), t, EIGHTH * 8, 'sine', 0.05 * m.vol, 0.4);
+      }
+      if (step % 8 === 4) note(midi(BASS[bar] + 7), t, EIGHTH * 3, 'sine', 0.18 * m.vol, 0.04);
+      if (m.bells && step % 4 === 2) note(midi(PADS[bar][2] + 24), t, 0.5, 'sine', 0.05 * m.vol, 0.005);
+      next += EIGHTH; step = (step + 1) % STEPS;
+    }
+  }
+  function fade(to, secs) {
+    if (!master) return;
+    const t = ac.currentTime; master.gain.cancelScheduledValues(t); master.gain.setValueAtTime(master.gain.value, t); master.gain.linearRampToValueAtTime(to, t + secs);
+  }
+  function play(m) {
+    if (!MOODS[m] || m === mood) return;
+    if (!ac) { mood = m; return; }
+    graph();
+    const first = !mood; mood = m; step = 0; next = 0;
+    if (!timer) timer = setInterval(schedule, 100);
+    // A short dip between moods, then the new loop fades in (600 ms in all).
+    if (first) fade(isMuted ? 0 : 0.055, 0.6); else { fade(0.0001, 0.25); const g = ++gen; setTimeout(() => { if (g === gen) fade(isMuted ? 0 : 0.055, 0.35); }, 250); }
+    schedule();
+  }
+  function stop() {
+    mood = null; if (!master) return;
+    fade(0.0001, 0.4); const g = ++gen;
+    setTimeout(() => { if (g !== gen) return; clearInterval(timer); timer = 0; for (const o of live) { try { o.stop(); } catch (e) {} } live.clear(); }, 450);
+  }
+  function setMuted(v) { isMuted = !!v; if (master) fade(isMuted || !mood ? 0.0001 : 0.055, 0.2); }
+  // Babble: a few syllables of formant-filtered buzz, each customer with its own voice.
+  // kind: 0 dragon, 1 ghost, 2 robot, 3 cloud, 4 worm, 5 witch cat. mood: hello, happy, meh.
+  const VOICES = [
+    {f0: 150, type: 'sawtooth', formants: [500, 1100], syll: 0.15, breath: 0},
+    {f0: 420, type: 'triangle', formants: [800, 2200], syll: 0.18, breath: 0.6},
+    {f0: 260, type: 'square', formants: [900, 1800], syll: 0.09, breath: 0},
+    {f0: 300, type: 'sine', formants: [600, 1400], syll: 0.2, breath: 0.3},
+    {f0: 520, type: 'sawtooth', formants: [900, 2500], syll: 0.07, breath: 0},
+    {f0: 380, type: 'sawtooth', formants: [700, 1700], syll: 0.16, breath: 0.1},
+  ];
+  function babble(kind, how = 'hello') {
+    if (!ac || ac.state !== 'running' || muted) return;
+    const v = VOICES[kind] || VOICES[0];
+    const n = how === 'meh' ? 2 : how === 'happy' ? 5 : 3 + ((Math.random() * 2) | 0);
+    let t = ac.currentTime + 0.02;
+    for (let i = 0; i < n; i++) {
+      const len = v.syll * (0.8 + Math.random() * 0.5);
+      // Contour: rises when happy, gently falls (never sad) when meh, a question lilt for hello.
+      const k = n > 1 ? i / (n - 1) : 0;
+      const shape = how === 'happy' ? 1 + k * 0.5 : how === 'meh' ? 1 - k * 0.15 : 1 + Math.sin(k * Math.PI) * 0.25 + (i === n - 1 ? 0.2 : 0);
+      const f = v.f0 * shape * (0.94 + Math.random() * 0.12);
+      const o = ac.createOscillator(), g = ac.createGain(), out = ac.createGain();
+      o.type = v.type; o.frequency.setValueAtTime(f, t);
+      if (kind === 5) o.frequency.exponentialRampToValueAtTime(f * 1.5, t + len * 0.5); // a little meow
+      o.frequency.exponentialRampToValueAtTime(f * (how === 'meh' ? 0.85 : 1.08), t + len);
+      out.gain.value = 0.11;
+      for (const [j, fq] of v.formants.entries()) {
+        const bp = ac.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 5;
+        bp.frequency.setValueAtTime(fq * (0.85 + Math.random() * 0.3), t);
+        bp.frequency.linearRampToValueAtTime(fq * (0.85 + Math.random() * 0.3), t + len);
+        const bg = ac.createGain(); bg.gain.value = j ? 0.6 : 1;
+        o.connect(bp).connect(bg).connect(g);
+      }
+      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(1, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+      g.connect(out).connect(ac.destination); o.start(t); o.stop(t + len + 0.03);
+      if (v.breath) noise(len, 0.03 * v.breath, v.formants[1], t - ac.currentTime, 0.8);
+      t += len + 0.035;
+    }
+  }
+  // The first touch creates the audio context: a mood asked for before it starts now.
+  function wake() { if (mood && !master && ac) { const m = mood; mood = null; play(m); } }
+  return {play, stop, setMuted, babble, wake, get mood() { return mood; }};
+})();
 
 // ---- 10-scene.js ----
 // ---------- three.js scene ----------
@@ -1269,6 +1387,7 @@ function handle(ev, ctx) {
       placed.length = 0; clearCake();
       showCustomer(a); arriving = {t: 0};
       station = ST.MOLD; setTray('mold'); showOrder(); updateHud(); arrivedAt = performance.now(); creamPct = 0;
+      music.play('shop'); setTimeout(() => music.babble(a, 'hello'), 550);
       break; }
     case EV.SHAPE: case EV.FLAVOR: {
       const st = state();
@@ -1339,6 +1458,7 @@ function afterTasting() {
   placed.length = 0; clearCake();
   run(wasm.cakes_next(), {});
   if (station === ST.DAY_END) { showDayEnd(); return; }
+  music.play('shop');
   busy = false; updateHud();
 }
 
@@ -1350,7 +1470,7 @@ function showScreen(id) {
   hud.hidden = !playing;
   if (!playing) { bubble.classList.remove('on'); setTray(''); }
 }
-function openTitle() { busy = true; showScreen('title'); }
+function openTitle() { busy = true; showScreen('title'); music.play('title'); }
 function openChoose() {
   const cards = $('cards'); cards.innerHTML = '';
   [[0, SVG.hatSmall], [1, SVG.hatBig]].forEach(([d, art]) => {
@@ -1419,7 +1539,7 @@ function showDayEnd() {
   p.appendChild(btns);
   el.appendChild(p);
   if (!dayEndTracked) { dayEndTracked = true; track('day_done', {difficulty: st[S.DIFF], day: st[S.DAY], hearts: st[S.HEARTS_TODAY], coins: st[S.COINS]}); }
-  showScreen('dayend');
+  showScreen('dayend'); music.play('taste');
   sfx.fanfare();
   confetti(40);
 }
@@ -1443,6 +1563,7 @@ function showGifts() {
   el.onpointerdown = e => { e.preventDefault(); close(); };
 }
 function openShop() {
+  music.play('title');
   const el = $('shop'); el.innerHTML = '';
   const p = make('div', 'panel');
   const head = make('div', 'row'); const coins = make('div', 'total', SVG.coin + `<span>${state()[S.COINS]}</span>`); head.appendChild(coins); p.appendChild(head);
@@ -1633,6 +1754,7 @@ function tasteStep(dt, now) {
   // 2.1 s: reaction starts; hearts in the bubble.
   if (!T.react && t > 2.1) {
     T.react = true; cake.visible = false; for (const m of placed) m.visible = false;
+    music.play('taste'); music.babble(state()[S.CUSTOMER], T.hearts === 1 ? 'meh' : 'happy');
     bubble.classList.remove('pout'); bubble.classList.add('on'); showHearts(T.hearts);
     if (cust.mouth && !T.pouted) cust.mouth.rotation.z = Math.PI;
     (sfx[REACT_SFX[T.reaction]] || sfx.giggle)();
@@ -1740,6 +1862,7 @@ requestAnimationFrame(loop);
 
 // Test hooks (read-only views and the same entry points a finger uses).
 window.__cakes = {
+  get audio() { return {state: ac && ac.state, mood: music.mood}; }, babble: (k, m) => music.babble(k, m),
   get state() { return state(); }, get order() { return order(); }, get fps() { return fps; },
   get log() { return log.slice(); }, get busy() { return busy; }, get placed() { return placed.length; },
   get station() { return station; }, get save() { return JSON.parse(JSON.stringify(save)); },
